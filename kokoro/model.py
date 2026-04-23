@@ -116,6 +116,73 @@ class KModel(torch.nn.Module):
         t_en = self.text_encoder(input_ids, input_lengths, text_mask)
         asr = t_en @ pred_aln_trg
         audio = self.decoder(asr, F0_pred, N_pred, ref_s[:, :128]).squeeze()
+
+        # Trim BOS/EOS frame regions from the output audio.
+        #
+        # `forward()` wraps every phoneme sequence with `[0, ..., 0]` (see
+        # `input_ids = torch.LongTensor([[0, *input_ids, 0]])`), and
+        # `pred_dur` above uses `clamp(min=1)` — so the BOS and EOS tokens
+        # are each guaranteed at least one frame of duration. The decoder
+        # then fills those frames with something. On LONG utterances that
+        # something is close enough to silence to go unnoticed. On SHORT
+        # utterances (titles, single words with colons, empty-line
+        # periods) those frames become a meaningful fraction of the clip
+        # AND the model's rendering of a clamp-min-1 BOS/EOS with
+        # essentially no surrounding phoneme context leaks formant ring
+        # / "breathing" artifacts rather than clean silence.
+        #
+        # This is the root cause behind:
+        #   - hexgrad/kokoro#228 ("strange artifacts for brief text
+        #     passages", "odd breathing sounds on short lines with
+        #     periods")
+        #   - santinic/audiblez#110 ("periods on empty lines produce
+        #     an unintended 'er' sound")
+        #
+        # Trim amounts:
+        #   BOS: `pred_dur[0] - 3` frames. The `-3` matches the offset
+        #        used in `pipeline.join_timestamps` (line 306), which
+        #        reports word.start at `(pred_dur[0] - 3) / 40` seconds
+        #        — i.e. the word's actual audio onset begins ~3 frames
+        #        before BOS formally ends, so we keep those 3 frames to
+        #        avoid clipping the first phoneme.
+        #   EOS: `pred_dur[-1]` frames. `join_timestamps` does NOT
+        #        include EOS in `word.end_ts` (it stops summing at the
+        #        last real phoneme), so the full EOS region can be
+        #        dropped without losing any reported speech time.
+        #
+        # After trimming the audio we also adjust `pred_dur` so that
+        # downstream `join_timestamps` produces timestamps matching the
+        # TRIMMED audio (word.start_ts = 0 for single-word inputs, etc.).
+        # `pred_dur` is only consumed upstream via `pred_aln_trg`, which
+        # has already been built and passed through the decoder by this
+        # point, so mutating it now is safe.
+        #
+        # Guards:
+        #   - Skips if audio isn't 1-D or pred_dur has fewer than 3
+        #     entries (would mean no real phonemes).
+        #   - Skips if the computed trim would leave an empty or
+        #     reversed buffer.
+        if audio.ndim == 1 and pred_dur.ndim == 1 and pred_dur.numel() >= 3:
+            total_frames = int(pred_dur.sum().item())
+            if total_frames > 0:
+                samples_per_frame = audio.shape[-1] // total_frames
+                bos_frames_orig = int(pred_dur[0].item())
+                eos_frames_orig = int(pred_dur[-1].item())
+                bos_frames_to_trim = max(0, bos_frames_orig - 3)
+                eos_frames_to_trim = eos_frames_orig
+                bos_samples = bos_frames_to_trim * samples_per_frame
+                eos_samples = eos_frames_to_trim * samples_per_frame
+                end = audio.shape[-1] - eos_samples
+                if 0 <= bos_samples < end:
+                    audio = audio[bos_samples:end]
+                    # Adjust pred_dur to reflect the trim so downstream
+                    # consumers (join_timestamps) produce timings that
+                    # align with the trimmed audio's new time-zero.
+                    new_pred_dur = pred_dur.clone()
+                    new_pred_dur[0] = bos_frames_orig - bos_frames_to_trim
+                    new_pred_dur[-1] = eos_frames_orig - eos_frames_to_trim
+                    pred_dur = new_pred_dur
+
         return audio, pred_dur
 
     def forward(
